@@ -62,6 +62,16 @@ The model never writes the file. Code parses and validates each command (known r
 
 On approval, `apply` re-checks that the file is unchanged since the proposal, writes a backup next to it, edits the file atomically and runs the same KiCad checks. A failed check restores the original automatically; for ERC-fix runs a rise in ERC violations also restores it, while for your own requests new violations are shown for review instead. An ambiguous or impossible request ends with a question and writes nothing. Limits: sheets can be added, filled and connected but not moved or deleted, a sheet file may not be used by several sheets, symbols with several units or derived symbols are not supported, and new components are placed in columns of six to the right of the existing drawing, joined with net labels unless you ask for wires, so tidy the layout in KiCad. Hierarchical designs are edited as a whole: every sheet file the plan changes gets its own backup next to it, a new page is removed again if the checks fail, and the proposal is bound to a hash of every file of the design. KiCad names a net that crosses a sheet pin after the parent sheet's label, which the checks account for. The command-line checkpointer is in memory, so the pause only lasts for the running process; the API below keeps it in SQLite.
 
+## Starting the site
+
+From the repository folder:
+
+```powershell
+.\.venv\Scripts\python.exe .\kicad_api.py --root 'C:\Users\benoi\Documents' --cli 'C:\Program Files\KiCad\11.0\bin\kicad-cli.exe'
+```
+
+Then open <http://127.0.0.1:8765/>. `--root` is a folder the agent may edit (repeat it for several), `--cli` is the `kicad-cli` executable; `--port`, `--db` and `--model` are optional. Stop the server with Ctrl+C.
+
 ## HTTP API
 
 ```powershell
@@ -78,6 +88,8 @@ A local FastAPI service (`--port 8765`, `--db kicad-agent.sqlite`) runs the same
 | `GET /runs` | The 50 most recent runs |
 | `POST /images` (raw PNG, JPEG or WebP bytes, `Content-Type: image/...`) | Store a photo (201, returns `image_id`, its SHA-256); the type is checked from the bytes, at most 5 MB |
 | `GET /images/{image_id}` | The stored photo (only a 64-character hash is accepted) |
+| `POST /parts?name=...` (raw bytes of a `.kicad_mod`, `.kicad_sym`, `.step`/`.stp`, `.wrl` or a `.zip` of them) | Check the file with KiCad and store each footprint, symbol and 3D model it holds (201, `{"parts": [{part_id, kind, name, summary}]}`); the kind comes from the bytes, at most 20 MB |
+| `GET /parts/{part_id}/preview` | KiCad's SVG drawing of a stored footprint |
 | `GET /previews/{name}` | A before or after SVG of a proposal (only generated names `<16 hex>-before-N.svg` or `-after-N.svg`, N from 1 to 4) |
 
 Nothing is written before a decision with `approved: true`. `accept_editor_risk` must be `true` unless KiCad IPC confirms no editor has the project open, because saving from an open editor would overwrite the edit. The database holds the schematic text and proposals of each run, never the Copilot token.
@@ -107,6 +119,17 @@ In the web page, pick a PNG, JPEG or WebP photo or screenshot of a circuit (5 MB
 3. **Memory.** A photo is read once; asking to analyze it and then to reproduce it reuses the stored reading (tick **Relire la photo** to read it again). Corrections typed in the request win over the reading.
 
 Photos are kept under their SHA-256 in `<database>-images/` next to the database (never named by the client) and are sent to Copilot only when a run uses them. The reading can be wrong: read the table and the doubts before validating. Limits: parts with several units (most op-amps, logic gates), derived symbols, sub-sheets and wire drawing are not supported, so such parts end with a question; reproduced circuits are laid out in columns joined by net labels, not drawn like the photo; rails such as GND and +5V become net labels unless the schematic already has the matching power symbol.
+
+## Footprints, 3D models and symbols
+
+Ask for a part in plain words ("trouve une empreinte et un modèle 3D pour le MCP23017, puis ajoute le composant avec") or import your own files with **Fichiers à importer** (`.kicad_mod`, `.step`/`.stp`/`.wrl`, `.kicad_sym` or a `.zip` of them) and say what to do with them ("ajoute l'empreinte importée et affecte-la à U1"). The design is in [plan_import_parts.md](plan_import_parts.md).
+
+1. **Search, by code.** Copilot has no tools and no web access. When a request asks to find, search or download a footprint, model or symbol, one small call extracts the part numbers; code then searches the installed KiCad libraries (symbols by name, footprints through the symbol's `ki_fp_filters` and default footprint, with pad counts and whether a 3D model is attached) and, when nothing fits or a download is requested, EasyEDA / LCSC. Downloads go through a fetcher that allows only HTTPS on `easyeda.com` and `modules.easyeda.com`, refuses redirects and non-public addresses, and caps the size. The planner only sees a table of candidates with short refs (`p1`, `p2`...) and the commands `import_footprint p1 [as NAME]` (with its 3D model when it has one), `attach_3d p2 [Agent_Footprints:NAME]` and `import_symbol p3 [as NAME]`; it never handles a URL or a path.
+2. **Where files go.** Into project libraries `Agent_Footprints.pretty` (3D models in `Agent_Footprints.3dshapes`) and `Agent_Symbols.kicad_sym`, registered in the project's `fp-lib-table` and `sym-lib-table` (created when missing). Foreign model paths inside an imported footprint are dropped. Later requests are told which names the project libraries already hold.
+3. **Checks.** Every imported footprint and symbol must load in KiCad (`kicad-cli fp export svg` / `sym export svg`) at upload and again after writing, and each placed component must have a pad for every symbol pin. Otherwise the whole plan is rolled back. The review shows the source, the attribution text and KiCad's drawing of each imported footprint; the usual backup and undo cover the new files (undo deletes them and restores the tables).
+4. **Uploads.** Files are stored under their SHA-256 in `<database>-parts/`; archives are expanded safely (bare file names only, entry and size limits).
+
+Limits: only the schematic workflow imports parts (a board can then use `Agent_Footprints:NAME` with `change_footprint`); EasyEDA footprints are converted from their public JSON (pads, silkscreen lines, circles and arcs, holes, an automatic courtyard; polygon pads become rectangles) and their 3D placement is taken from their model data, so check the 3D viewer; symbols come from KiCad libraries or your files, not from EasyEDA; SnapEDA, Ultra Librarian and SamacSys need an account and are not downloaded. Licence: EasyEDA's library data requires the source notice "JLCEDA/EasyEDA Official Library" (the agent writes it into the footprint description and shows it in the review) and states commercial use as permitted when used in EasyEDA, so check the terms for your own use.
 
 ## Editing the PCB
 

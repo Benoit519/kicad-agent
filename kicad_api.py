@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import threading
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +21,9 @@ import kicad_agent
 from image_store import EXTENSIONS, MAX_IMAGE_BYTES, ImageError, ImageStore, sniff
 from kicad_planner import describe_action
 from kicad_workflow import build_graph
+from part_libraries import clean_name
+from part_parse import drafts_from_upload, footprint_svg
+from part_store import MAX_PART_BYTES, PART_ID, PartError, PartStore
 from pcb_actions import PcbAction
 from pcb_planner import SYNC_REQUEST, describe_pcb_action
 from pcb_workflow import build_pcb_graph
@@ -58,6 +62,7 @@ class RunRequest(BaseModel):
     image_id: str = Field(default='', pattern=r'^[0-9a-f]{64}$|^$', max_length=64)
     image_only: bool = False
     reread: bool = False
+    part_ids: list[str] = Field(default_factory=list, max_length=16)
 
 
 class Decision(BaseModel):
@@ -78,11 +83,12 @@ class RunService:
     """Runs the LangGraph workflow in background threads; progress lives in a SQLite checkpointer."""
 
     def __init__(self, database: Path, cli: str, roots: list[Path], model: str | None = None, workers: int = 2,
-                 images: Path | None = None):
+                 images: Path | None = None, parts: Path | None = None):
         if not roots:
             raise ValueError('At least one allowed root folder is required')
         self.cli, self.model = cli, model
         self.images = ImageStore(images or database.with_name(database.name + '-images'))
+        self.parts = PartStore(parts or database.with_name(database.name + '-parts'))
         self.roots = [root.resolve(strict=True) for root in roots]
         self.checkpoints = sqlite3.connect(database, check_same_thread=False, timeout=30)
         self.checkpoints.execute('PRAGMA journal_mode=WAL')
@@ -177,6 +183,30 @@ class RunService:
             raise RunError(400, str(error))
         return {'image_id': image_id, 'media_type': media_type, 'bytes': len(data)}
 
+    def add_part(self, data: bytes, filename: str) -> list[dict]:
+        """Store the footprints, symbols and 3D models found in an uploaded file (an archive gives several)."""
+        try:
+            drafts = drafts_from_upload(data, filename, self.cli)
+            found = []
+            for draft in drafts:
+                part_id = self.parts.save(draft.data, draft.kind, draft.name, **draft.meta)
+                found.append({'part_id': part_id, 'kind': draft.kind, 'name': draft.name,
+                              'summary': draft.meta.get('summary', '')})
+        except (PartError, subprocess.TimeoutExpired, OSError) as error:
+            raise RunError(400, str(error) if isinstance(error, PartError) else 'KiCad could not check the file')
+        return found
+
+    def part_preview(self, part_id: str) -> bytes:
+        if not self.parts.exists(part_id):
+            raise RunError(404, 'Unknown part')
+        data, meta = self.parts.load(part_id)
+        if meta['kind'] != 'footprint':
+            raise RunError(404, 'Only footprints have a drawing')
+        svg = footprint_svg(self.cli, data.decode('utf-8'), clean_name(meta['name']))
+        if svg is None:
+            raise RunError(404, 'KiCad cannot draw this footprint')
+        return svg
+
     def _remember(self, run_id: str) -> None:
         """Keep a compact record of a finished exchange; it feeds the model's memory and the undo checks."""
         snapshot = self.graph_for(self._row(run_id)[0]).get_state(self._config(run_id))
@@ -237,6 +267,16 @@ class RunService:
         elif body.image_only:
             raise RunError(400, 'Analyzing a photo needs a photo')
         request = body.request.strip()
+        if body.part_ids:
+            if is_pcb:
+                raise RunError(400, 'Importing footprints, 3D models and symbols is only available for schematics')
+            if body.undo_run_id:
+                raise RunError(400, 'An undo cannot carry imported files')
+            if not request:
+                raise RunError(400, 'Say what to do with the imported files')
+            for part_id in body.part_ids:
+                if not PART_ID.fullmatch(part_id) or not self.parts.exists(part_id):
+                    raise RunError(404, 'Unknown imported file; import it again')
         if body.image_id and not body.image_only and not request:
             request = PHOTO_REQUEST
         if is_pcb and not request and not body.undo_run_id:
@@ -250,7 +290,8 @@ class RunService:
             initial = {'schematic': str(schematic), 'cli': self.cli, 'socket': None, 'analyze': body.analyze,
                        'question': kicad_agent.DEFAULT_QUESTION, 'model': self.model, 'request': request,
                        'history': history, 'undo_run_id': body.undo_run_id,
-                       'image_path': image_path, 'image_only': body.image_only}
+                       'image_path': image_path, 'image_only': body.image_only,
+                       'parts_dir': str(self.parts.folder), 'part_ids': list(dict.fromkeys(body.part_ids))}
         if image_path and not body.reread:
             initial['reading'] = self.cached_reading(body.image_id)
         with self.lock:
@@ -373,6 +414,23 @@ def create_app(service: RunService, allowed_hosts: list[str] | None = None) -> F
                 raise HTTPException(413, f'The image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB')
             chunks.append(chunk)
         return guarded(service.add_image, b''.join(chunks))
+
+    @app.post('/parts', status_code=201)
+    async def upload_part(request: Request) -> dict:
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_PART_BYTES:
+                raise HTTPException(413, f'The file is larger than {MAX_PART_BYTES // (1024 * 1024)} MB')
+            chunks.append(chunk)
+        # The name only suggests a library name; the kind always comes from the bytes themselves.
+        return {'parts': guarded(service.add_part, b''.join(chunks), request.query_params.get('name', 'Part')[:120])}
+
+    @app.get('/parts/{part_id}/preview')
+    def part_preview(part_id: str) -> Response:
+        if not PART_ID.fullmatch(part_id):
+            raise HTTPException(404, 'Unknown part')
+        return Response(guarded(service.part_preview, part_id), media_type='image/svg+xml')
 
     @app.get('/images/{image_id}')
     def get_image(image_id: str) -> FileResponse:

@@ -1,7 +1,9 @@
 import argparse
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -17,8 +19,12 @@ import kicad_agent
 from circuit_reader import read_circuit
 from copilot_probe import load_token
 from image_store import ImageError, sniff
-from kicad_planner import Plan, build_plan_prompt, erc_fix_actions, parse_plan, symbol_help
+from kicad_planner import (PART_KINDS, Plan, PartQuery, build_part_query_prompt, build_plan_prompt, erc_fix_actions,
+                           parse_plan, symbol_help)
+from part_sources import assign_refs, clean_queries, format_parts, project_library_help, search_easyeda, search_stock
+from part_store import PartError, PartStore
 from previews import schematic_preview
+from safe_fetch import Fetcher
 from schematic_actions import Action, describe_components, execute, libraries, paper_dimensions
 from schematic_fix import approval_token, copy_project, erc_summary, read_text
 from schematic_hierarchy import hierarchy_digest, load_hierarchy
@@ -31,6 +37,11 @@ EDITOR_CLOSED = 'not_open_in_reachable_editor'
 MAX_PLAN_ATTEMPTS = 2
 MAX_PHOTO_PLAN_ATTEMPTS = 3
 MAX_SIMULATION_BYTES = 200 * 1024 * 1024
+PART_WORDS = re.compile(r'footprint|empreinte|3d|mod[eè]le|model|symbol|\.step|\.stp|\.wrl|\.kicad_mod|\.kicad_sym',
+                        re.I)
+SEARCH_WORDS = re.compile(r'trouve|cherche|recherche|find|search|look ?up|t[eé]l[eé]charg|download|fetch|easyeda|lcsc',
+                          re.I)
+DOWNLOAD_WORDS = re.compile(r't[eé]l[eé]charg|download|easyeda|lcsc|internet|en ligne|online|\bweb\b', re.I)
 
 
 class State(TypedDict, total=False):
@@ -47,6 +58,10 @@ class State(TypedDict, total=False):
     image_path: str
     image_only: bool
     reading: dict | None
+    parts_dir: str
+    part_ids: list
+    parts: list
+    parts_help: str
     file_digest: str
     text: str
     inventory: dict
@@ -145,7 +160,44 @@ def after_read_image(state: State) -> str:
     reading = state.get('reading')
     if reading and not reading['is_circuit']:
         return 'not_a_circuit'
-    return 'plan'
+    return 'find_parts'
+
+
+def make_find_parts(fetcher: Fetcher | None = None):
+    def find_parts(state: State) -> dict:
+        """Look for footprints, 3D models and symbols the request needs; only code reaches the network."""
+        uploaded = state.get('part_ids') or []
+        request = state.get('request') or ''
+        searching = bool(request and PART_WORDS.search(request) and SEARCH_WORDS.search(request))
+        if state.get('undo_run_id') or not state.get('parts_dir') or not (uploaded or searching):
+            return {}
+        store = PartStore(Path(state['parts_dir']))
+        parts, notes, stock = [], [], None
+        for part_id in uploaded:
+            try:
+                parts.append({'part_id': part_id, **store.meta(part_id)})
+            except PartError as error:
+                notes.append(str(error))
+        if searching:
+            queries, hint = [], ''
+            token = load_token()
+            if token:
+                try:
+                    found = asyncio.run(kicad_agent.analyze(token, build_part_query_prompt(request),
+                                                            state.get('model'), PartQuery))
+                    queries, hint = clean_queries(found.queries), found.package_hint.strip()[:60]
+                except Exception as error:
+                    notes.append(f'The part numbers could not be extracted ({type(error).__name__})')
+            if queries:
+                libs = replace(libraries(state['cli']), project=Path(state['schematic']).parent)
+                stock = search_stock(libs, queries, hint)
+                if DOWNLOAD_WORDS.search(request) or not stock['footprints']:
+                    downloaded, more = search_easyeda(fetcher or Fetcher(), store, queries)
+                    parts += [part for part in downloaded if part['part_id'] not in {p['part_id'] for p in parts}]
+                    notes += more
+        parts = assign_refs(parts)
+        return {'parts': parts, 'parts_help': format_parts(stock, parts, notes)}
+    return find_parts
 
 
 def max_attempts(state: State) -> int:
@@ -182,13 +234,14 @@ def plan(state: State) -> dict:
     prompt = build_plan_prompt(state['components'], nets, violations, state['request'],
                                state.get('plan_errors'), state.get('history'), state.get('reading'),
                                pin_tables, f'; the sheet is {name}, {width} x {height} mm, x grows to the right and y downwards',
-                               state.get('hierarchy'))
+                               state.get('hierarchy'), '\n'.join(filter(None, [
+                                   state.get('parts_help', ''), project_library_help(Path(state['schematic']).parent)])))
     try:
         result = asyncio.run(kicad_agent.analyze(token, prompt, state.get('model'), Plan))
     except Exception as error:
         return {'attempts': attempts, 'actions': [],
                 'plan_error': f'Copilot planning failed ({type(error).__name__})'}
-    actions, syntax_errors = parse_plan(result.actions)
+    actions, syntax_errors = parse_plan(result.actions, state.get('parts'))
     if syntax_errors:
         return {'attempts': attempts, 'actions': [], 'plan_error': '', 'clarification': '',
                 'plan_errors': syntax_errors, 'syntax_rejected': True}
@@ -211,6 +264,14 @@ def after_plan(state: State) -> str:
 
 def folder_size(folder: Path) -> int:
     return sum(path.stat().st_size for path in folder.rglob('*') if path.is_file())
+
+
+def parts_store(state: State) -> PartStore | None:
+    return PartStore(Path(state['parts_dir'])) if state.get('parts_dir') else None
+
+
+def part_args(state: State, actions: list[Action]) -> dict:
+    return {'parts': parts_store(state)} if any(action.kind in PART_KINDS for action in actions) else {}
 
 
 def simulate_undo(state: State, schematic: Path, actions: list[Action], previews: Path | None = None) -> dict:
@@ -248,13 +309,13 @@ def make_simulate(previews: Path | None):
             copy = Path(temp) / 'project'
             copy_project(schematic.parent, copy)
             result = execute(copy / schematic.name, actions, state['cli'], make_backup=False,
-                             rollback_on_erc_worse=not state.get('request'))
+                             rollback_on_erc_worse=not state.get('request'), **part_args(state, actions))
             if not result['applied']:
                 return {'simulation': None, 'plan_errors': result.get('errors') or [result['error']]}
             preview = schematic_preview(state['cli'], schematic, copy / schematic.name, previews,
                                         approval_token(state['file_digest'], state['actions']))
         return {'simulation': {key: result[key] for key in ('changes', 'erc_before', 'erc_after', 'new_violations')}
-                              | {'preview': preview},
+                              | {'preview': preview, 'imports': result.get('imports', [])},
                 'plan_errors': []}
     return simulate
 
@@ -282,6 +343,7 @@ def review(state: State) -> dict:
         'erc_after': simulation['erc_after'],
         'new_violations': simulation['new_violations'],
         'preview': simulation.get('preview'),
+        'imports': simulation.get('imports', []),
         'analysis': state.get('analysis'),
         'reading': state.get('reading'),
         'editor': state['editor'],
@@ -307,8 +369,9 @@ def apply(state: State) -> dict:
         if result.get('errors'):
             return {'outcome': {'status': 'refused', 'reason': ' '.join(result['errors'])}}
         return {'outcome': {'status': 'undone' if result['applied'] else 'rolled_back', **result}}
-    result = execute(schematic, [Action(**action) for action in state['actions']], state['cli'],
-                     make_backup=True, rollback_on_erc_worse=not state.get('request'))
+    actions = [Action(**action) for action in state['actions']]
+    result = execute(schematic, actions, state['cli'], make_backup=True,
+                     rollback_on_erc_worse=not state.get('request'), **part_args(state, actions))
     return {'outcome': {'status': 'applied' if result['applied'] else 'rolled_back', **result}}
 
 
@@ -344,16 +407,18 @@ TERMINAL_NODES = (apply, declined, nothing_to_fix, needs_clarification, plan_fai
                   not_a_circuit)
 
 
-def build_graph(checkpointer=None, previews: Path | None = None):
+def build_graph(checkpointer=None, previews: Path | None = None, fetcher: Fetcher | None = None):
     graph = StateGraph(State)
     for node in (read, analyze, read_image, plan, review, *TERMINAL_NODES):
         graph.add_node(node.__name__, node)
     graph.add_node('simulate', make_simulate(previews))
+    graph.add_node('find_parts', make_find_parts(fetcher))
     graph.add_edge(START, 'read')
     graph.add_edge('read', 'analyze')
     graph.add_edge('analyze', 'read_image')
     graph.add_conditional_edges('read_image', after_read_image,
-                                ['plan', 'plan_failed', 'image_described', 'not_a_circuit'])
+                                ['find_parts', 'plan_failed', 'image_described', 'not_a_circuit'])
+    graph.add_edge('find_parts', 'plan')
     graph.add_conditional_edges(
         'plan', after_plan, ['plan', 'simulate', 'needs_clarification', 'nothing_to_fix', 'plan_failed'])
     graph.add_conditional_edges('simulate', after_simulate, ['review', 'plan', 'plan_failed'])

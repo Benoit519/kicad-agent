@@ -23,6 +23,9 @@ const OUTCOME_LABELS = {
 const POLL_MS = 2000;
 const SCHEMATIC_KEY = 'kicadAgentSchematic';
 const PHOTO_KEY = 'kicadAgentPhoto';
+const PARTS_KEY = 'kicadAgentParts';
+const MAX_PART_FILE_BYTES = 20 * 1024 * 1024;
+const PART_KINDS = { footprint: 'Empreinte', model: 'Modèle 3D', symbol: 'Symbole' };
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const PHOTO_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 const PHOTO_ANALYZE_TEXT = 'Analyse de la photo';
@@ -38,7 +41,7 @@ function isPcb(path) {
   return String(path).trim().toLowerCase().endsWith('.kicad_pcb');
 }
 
-const state = { selected: null, rendered: '', busy: false, photo: null };
+const state = { selected: null, rendered: '', busy: false, photo: null, parts: [] };
 
 const $ = (id) => document.getElementById(id);
 
@@ -228,6 +231,22 @@ function photoThumb(imageId) {
   return el('img', { className: 'photo-thumb', attrs: { src: `/images/${encodeURIComponent(imageId)}`, alt: 'Photo envoyée' } });
 }
 
+function importsBlock(imports) {
+  if (!imports || !imports.length) return null;
+  const block = el('div', {}, el('h3', { text: 'Éléments ajoutés aux bibliothèques du projet' }));
+  for (const item of imports) {
+    const label = `${PART_KINDS[item.kind] || item.kind} ${item.lib_id} (source : ${item.source})`;
+    const entry = el('div', { className: 'box' }, el('strong', { text: label }));
+    if (item.attribution) entry.append(el('p', { text: item.attribution, className: 'hint' }));
+    if (item.kind === 'footprint' && /^[0-9a-f]{64}$/.test(item.part_id)) {
+      entry.append(el('img', { className: 'preview light', attrs: { src: `/parts/${item.part_id}/preview`, alt: `Dessin de ${item.lib_id}` } }));
+    }
+    block.append(entry);
+  }
+  block.append(el('p', { text: 'Vérifiez la licence et la source de ces fichiers avant de les utiliser dans un produit.', className: 'hint' }));
+  return block;
+}
+
 async function decide(view, approved, acceptRisk, message, buttons) {
   if (state.busy) return;
   state.busy = true;
@@ -253,6 +272,8 @@ function renderReview(view, body) {
   body.append(el('p', { text: review.summary || '', className: 'summary' }));
 
   body.append(el('h3', { text: 'Modifications prévues' }), changeList(review.changes));
+  const imported = importsBlock(review.imports);
+  if (imported) body.append(imported);
   if (review.domain === 'pcb') {
     body.append(el('h3', { text: 'Contrôle DRC (simulé sur une copie)' }),
       ercTable(review.drc_before, review.drc_after, 'Contrôle DRC'));
@@ -444,6 +465,7 @@ async function submitRun(imageOnly) {
       payload.reread = $('reread').checked;
       if (!payload.request) payload.request = imageOnly ? PHOTO_ANALYZE_TEXT : PHOTO_REPRODUCE_TEXT;
     }
+    if (state.parts.length && !isPcb(schematic)) payload.part_ids = state.parts.map((part) => part.id);
     const run = await api('/runs', 'POST', payload);
     sessionStorage.setItem(SCHEMATIC_KEY, schematic);
     setMessage(message, 'Demande envoyée, calcul en cours.', true);
@@ -511,6 +533,51 @@ try {
 showPhoto();
 
 $('schematic').value = sessionStorage.getItem(SCHEMATIC_KEY) || '';
+
+function showParts() {
+  const list = $('parts-list');
+  list.replaceChildren();
+  for (const part of state.parts) {
+    list.append(el('li', { text: `${PART_KINDS[part.kind] || part.kind} ${part.name}${part.summary ? ` : ${part.summary}` : ''}` }));
+  }
+  $('parts-box').hidden = !state.parts.length;
+  if (!state.parts.length) $('parts').value = '';
+}
+
+function setParts(parts) {
+  state.parts = parts;
+  sessionStorage.setItem(PARTS_KEY, JSON.stringify(parts));
+  showParts();
+}
+
+$('parts').addEventListener('change', async () => {
+  const message = $('form-message');
+  setMessage(message, '');
+  const added = [];
+  try {
+    for (const file of Array.from($('parts').files)) {
+      if (file.size > MAX_PART_FILE_BYTES) throw new Error(`${file.name} dépasse 20 Mo.`);
+      const stored = await api(`/parts?name=${encodeURIComponent(file.name.slice(0, 100))}`, 'POST', new Blob([file], { type: 'application/octet-stream' }));
+      for (const part of stored.parts) added.push({ id: part.part_id, kind: part.kind, name: part.name, summary: part.summary });
+    }
+    const known = new Set(state.parts.map((part) => part.id));
+    setParts([...state.parts, ...added.filter((part) => !known.has(part.id))]);
+    if (added.length) setMessage(message, 'Fichiers vérifiés par KiCad et gardés sur le serveur local. Dites dans la demande ce qu\u2019il faut en faire.', true);
+  } catch (error) {
+    setMessage(message, error.message);
+  }
+  $('parts').value = '';
+});
+
+$('parts-clear').addEventListener('click', () => setParts([]));
+
+try {
+  const savedParts = JSON.parse(sessionStorage.getItem(PARTS_KEY) || '[]');
+  state.parts = Array.isArray(savedParts) ? savedParts.filter((part) => /^[0-9a-f]{64}$/.test(part.id)).slice(0, 16) : [];
+} catch (error) {
+  state.parts = [];
+}
+showParts();
 
 function showTools() {
   const pcb = isPcb($('schematic').value);

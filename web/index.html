@@ -36,6 +36,13 @@
           <label class="inline"><input id="reread" type="checkbox"> Relire la photo (ignorer la lecture mémorisée)</label>
           <button type="button" id="photo-remove">Retirer la photo</button>
         </div>
+
+        <label for="parts">Fichiers à importer (facultatif : empreinte .kicad_mod, modèle 3D .step / .stp / .wrl, symbole .kicad_sym ou archive .zip)</label>
+        <input id="parts" type="file" accept=".kicad_mod,.kicad_sym,.step,.stp,.wrl,.zip" multiple>
+        <div id="parts-box" class="photo-box" hidden>
+          <ul id="parts-list" class="changes"></ul>
+          <button type="button" id="parts-clear">Retirer les fichiers importés</button>
+        </div>
         </div>
 
         <div class="actions">

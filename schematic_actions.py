@@ -1,5 +1,5 @@
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from functools import lru_cache
@@ -13,6 +13,13 @@ from xml.etree import ElementTree
 
 from pydantic import BaseModel, ConfigDict
 
+from part_libraries import (FOOTPRINT_FOLDER, FOOTPRINT_LIBRARY, FOOTPRINT_TABLE, MODELS_FOLDER, PART_NAME, SYMBOL_FILE,
+                            SYMBOL_LIBRARY, SYMBOL_TABLE, footprint_uri, model_uri, project_library_path,
+                            symbol_uri, with_library)
+from part_parse import (drop_models, footprint_loads, rename_footprint, set_model, symbol_block, symbol_info,
+                        symbol_library_text, symbol_loads)
+from part_store import PartError, PartStore
+from pcb_library import LibraryError, footprint_file
 from schematic_fix import (ROOT_UUID, _property, block_end, erc_summary, power_library, render_flag,
                            replace_atomically)
 from schematic_hierarchy import (SHEET_FILE, SHEET_NAME, SHEET_PIN_NAME, SHEET_PIN_REFERENCE, SHEET_SHAPES, Sheet,
@@ -49,7 +56,8 @@ class Action(BaseModel):
     kind: Literal['add_component', 'set_field', 'connect_pins', 'add_pwr_flag', 'delete_component',
                   'rename_component', 'disconnect_pin', 'no_connect', 'set_property', 'undo_last',
                   'move_component', 'shift_component', 'rotate_component', 'mirror_component', 'add_note',
-                  'rename_net', 'add_sheet', 'add_sheet_pin', 'select_sheet', 'set_flag']
+                  'rename_net', 'add_sheet', 'add_sheet_pin', 'select_sheet', 'set_flag',
+                  'import_footprint', 'attach_3d', 'import_symbol']
     reference: str = ''
     lib_id: str = ''
     value: str = ''
@@ -66,6 +74,7 @@ class Action(BaseModel):
 class Libraries:
     symbols: Path
     footprints: Path
+    project: Path | None = None
 
 
 @dataclass
@@ -73,8 +82,9 @@ class Built:
     text: str
     errors: list[str]
     lines: list[str]
-    files: dict[str, str] = field(default_factory=dict)
+    files: dict[str, str | bytes] = field(default_factory=dict)
     created: list[str] = field(default_factory=list)
+    imports: list[dict] = field(default_factory=list)
 
 
 def libraries(cli: str) -> Libraries:
@@ -98,12 +108,16 @@ def read_library(path: str) -> str:
     return Path(path).read_text(encoding='utf-8')
 
 
-def library_symbol(lib_id: str, symbols_dir: Path) -> str:
+def library_symbol(lib_id: str, symbols_dir: Path, project: Path | None = None) -> str:
     library, name = lib_id.split(':', 1)
     path = symbols_dir / f'{library}.kicad_sym'
-    if not path.is_file():
+    own = project_library_path(project, SYMBOL_TABLE, library) if project else None
+    if own is not None and own.is_file():
+        text = own.read_text(encoding='utf-8')
+    elif path.is_file():
+        text = read_library(str(path))
+    else:
         raise ActionError(f'symbol library {library} not found')
-    text = read_library(str(path))
     found = re.search(r'\(symbol "' + re.escape(name) + r'"\s', text)
     if not found:
         raise ActionError(f'symbol {lib_id} not found')
@@ -474,10 +488,15 @@ def drawing_origin(text: str) -> Decimal:
 
 class Editor:
     def __init__(self, text: str, inventory: dict, libs: Libraries, project: str = '',
-                 sheets: dict[str, Sheet] | None = None, existing_files: set[str] | None = None):
+                 sheets: dict[str, Sheet] | None = None, existing_files: set[str] | None = None,
+                 parts: PartStore | None = None):
         # Edit with "\n" only and restore each file's own line ending at the end.
         self.project = project
         self.libs = libs
+        self.parts = parts
+        self.assets: dict[str, str | bytes] = {}
+        self.imports: list[dict] = []
+        self.last_footprint = ''
         self.added: list[str] = []
         self.gone: set[str] = set()
         self.existing_files = set(existing_files or ())
@@ -533,7 +552,7 @@ class Editor:
         existing = lib_symbol_block(self.text, lib_id)
         if existing is not None:
             return existing
-        block = block or library_symbol(lib_id, self.libs.symbols)
+        block = block or self.find_symbol(lib_id)
         lib_start = self.text.index('(lib_symbols')
         insert_at = block_end(self.text, lib_start) - 1
         self.text = (self.text[:insert_at].rstrip() + '\n\t\t' + block + '\n\t' + self.text[insert_at:])
@@ -555,10 +574,123 @@ class Editor:
 
     def check_footprint(self, footprint: str) -> str:
         found = LIB_ID.fullmatch(footprint)
-        if not found or not (self.libs.footprints / f'{found.group(1)}.pretty'
-                             / f'{found.group(2)}.kicad_mod').is_file():
-            raise ActionError(f'footprint {footprint} not found in the KiCad footprint libraries')
-        return footprint
+        if found and (self.libs.footprints / f'{found.group(1)}.pretty' / f'{found.group(2)}.kicad_mod').is_file():
+            return footprint
+        if found and found.group(1) == FOOTPRINT_LIBRARY and f'{FOOTPRINT_FOLDER}/{found.group(2)}.kicad_mod' in self.assets:
+            return footprint
+        if found and self.libs.project is not None:
+            try:
+                footprint_file(footprint, self.libs.footprints, self.libs.project)
+                return footprint
+            except LibraryError:
+                pass
+        raise ActionError(f'footprint {footprint} not found in the KiCad footprint libraries')
+
+    def find_symbol(self, lib_id: str) -> str:
+        library, name = lib_id.split(':', 1)
+        pending = self.assets.get(SYMBOL_FILE) if library == SYMBOL_LIBRARY else None
+        if isinstance(pending, str):
+            block = symbol_block(pending, name)
+            if block:
+                return block.replace(f'(symbol "{name}"', f'(symbol "{lib_id}"', 1)
+        return library_symbol(lib_id, self.libs.symbols, self.libs.project)
+
+    # Imported footprints, 3D models and symbols live in project-local libraries ------------------------------
+    def project_file(self, relative: str) -> str | bytes | None:
+        if relative in self.assets:
+            return self.assets[relative]
+        path = self.libs.project / relative if self.libs.project else None
+        if path is not None and path.is_file():
+            return path.read_bytes() if relative.startswith(MODELS_FOLDER) else path.read_text(encoding='utf-8')
+        return None
+
+    def register_library(self, table: str, name: str, uri: str) -> None:
+        self.assets[table] = with_library(self.project_file(table) or '', table, name, uri)
+
+    def part(self, part_id: str, kind: str) -> tuple[bytes, dict]:
+        if self.libs.project is None:
+            raise ActionError('importing parts needs the project folder')
+        if self.parts is None:
+            raise ActionError('no staged part is available')
+        try:
+            data, meta = self.parts.load(part_id)
+        except PartError as error:
+            raise ActionError(str(error))
+        if meta.get('kind') != kind:
+            raise ActionError(f'that part is a {meta.get("kind")}, not a {kind}')
+        return data, meta
+
+    def part_name(self, requested: str, fallback: str) -> str:
+        name = requested or fallback
+        if not PART_NAME.fullmatch(name):
+            raise ActionError('the name must use letters, digits, _ . + - only (at most 100 characters)')
+        return name
+
+    def import_footprint(self, action: Action) -> str:
+        data, meta = self.part(action.value, 'footprint')
+        name = self.part_name(action.reference, meta['name'])
+        relative = f'{FOOTPRINT_FOLDER}/{name}.kicad_mod'
+        if self.project_file(relative) is not None:
+            raise ActionError(f'{FOOTPRINT_LIBRARY}:{name} already exists; pick another name with "as NAME"')
+        self.assets[relative] = drop_models(rename_footprint(data.decode('utf-8'), name))
+        self.register_library(FOOTPRINT_TABLE, FOOTPRINT_LIBRARY, footprint_uri())
+        self.last_footprint = f'{FOOTPRINT_LIBRARY}:{name}'
+        self.imports.append({'kind': 'footprint', 'lib_id': self.last_footprint, 'part_id': action.value,
+                             'source': meta.get('source', 'upload'), 'attribution': meta.get('attribution', '')})
+        lines = [f'Import footprint {self.last_footprint} ({meta.get("source", "upload")}, {meta.get("summary", "")})']
+        linked = meta.get('model_part')
+        if linked and self.parts is not None and self.parts.exists(linked):
+            lines.append(self.attach_model(linked, self.last_footprint))
+        return '; '.join(lines)
+
+    def attach_3d(self, action: Action) -> str:
+        target = action.footprint or self.last_footprint
+        if not target:
+            raise ActionError('attach_3d needs a footprint of the Agent_Footprints library (import one first)')
+        return self.attach_model(action.value, target)
+
+    def attach_model(self, part_id: str, target: str) -> str:
+        data, meta = self.part(part_id, 'model')
+        found = LIB_ID.fullmatch(target)
+        if not found or found.group(1) != FOOTPRINT_LIBRARY:
+            raise ActionError(f'a 3D model can only be attached to a footprint of {FOOTPRINT_LIBRARY}')
+        name = found.group(2)
+        relative = f'{FOOTPRINT_FOLDER}/{name}.kicad_mod'
+        text = self.project_file(relative)
+        if not isinstance(text, str):
+            raise ActionError(f'footprint {target} does not exist; import it first')
+        extension = 'wrl' if meta.get('extension') == 'wrl' else 'step'
+        self.assets[f'{MODELS_FOLDER}/{name}.{extension}'] = data
+        self.assets[relative] = set_model(text, model_uri(name, extension), meta.get('offset'), meta.get('rotate'))
+        self.imports.append({'kind': 'model', 'lib_id': target, 'part_id': part_id,
+                             'source': meta.get('source', 'upload'), 'attribution': meta.get('attribution', '')})
+        return f'Attach the 3D model {name}.{extension} to {target}'
+
+    def import_symbol(self, action: Action) -> str:
+        data, meta = self.part(action.value, 'symbol')
+        original = meta.get('original_name') or meta['name']
+        block = symbol_block(data.decode('utf-8'), original)
+        if block is None:
+            raise ActionError('that symbol file is damaged')
+        if '(extends' in block:
+            raise ActionError('a symbol that derives from another one cannot be imported')
+        name = self.part_name(action.reference, meta['name'])
+        existing = self.project_file(SYMBOL_FILE)
+        if isinstance(existing, str) and symbol_block(existing, name) is not None:
+            raise ActionError(f'{SYMBOL_LIBRARY}:{name} already exists; pick another name with "as NAME"')
+        block = block.replace(f'(symbol "{original}"', f'(symbol "{name}"', 1)
+        block = block.replace(f'(property "Value" "{original}"', f'(property "Value" "{name}"', 1)
+        block = re.sub(r'\(symbol "' + re.escape(original) + r'_(\d+_\d+)"',
+                       lambda found: f'(symbol "{name}_{found.group(1)}"', block)
+        if isinstance(existing, str):
+            end = existing.rstrip().rfind(')')
+            self.assets[SYMBOL_FILE] = existing[:end].rstrip('\n') + '\n\t' + block + '\n' + existing[end:]
+        else:
+            self.assets[SYMBOL_FILE] = symbol_library_text(block, '20241209')
+        self.register_library(SYMBOL_TABLE, SYMBOL_LIBRARY, symbol_uri())
+        self.imports.append({'kind': 'symbol', 'lib_id': f'{SYMBOL_LIBRARY}:{name}', 'part_id': action.value,
+                             'source': meta.get('source', 'upload'), 'attribution': meta.get('attribution', '')})
+        return (f'Import symbol {SYMBOL_LIBRARY}:{name} ({symbol_info(block)["summary"]}); use it with add_component')
 
     def add_component(self, action: Action) -> str:
         reference = action.reference
@@ -1221,30 +1353,35 @@ class Editor:
 
     def apply(self, action: Action) -> str:
         snapshot = (copy.deepcopy(self.states), self.current, list(self.added), set(self.gone),
-                    copy.deepcopy(self.model), set(self.existing_files))
+                    copy.deepcopy(self.model), set(self.existing_files), dict(self.assets), list(self.imports),
+                    self.last_footprint)
         try:
             return getattr(self, action.kind)(action)
         except (ValueError, OSError):
-            (self.states, self.current, self.added, self.gone, self.model, self.existing_files) = snapshot
+            (self.states, self.current, self.added, self.gone, self.model, self.existing_files, self.assets,
+             self.imports, self.last_footprint) = snapshot
             raise
 
-    def results(self) -> tuple[dict[str, str], list[str]]:
+    def results(self) -> tuple[dict[str, str | bytes], list[str]]:
         """The files that differ from what was read (line endings restored) and the ones that are new."""
-        files, created = {}, []
+        files: dict[str, str | bytes] = {}
+        created = []
         for state in self.states.values():
             text = state.text.replace('\n', state.newline)
             if state.created:
                 created.append(state.file)
             if state.created or text != state.original:
                 files[state.file] = text
+        files.update(self.assets)
         return files, created
 
 
 def build_edits(actions: list[Action], text: str, inventory: dict, libs: Libraries, project: str = '',
-                sheets: dict[str, Sheet] | None = None, existing_files: set[str] | None = None) -> Built:
+                sheets: dict[str, Sheet] | None = None, existing_files: set[str] | None = None,
+                parts: PartStore | None = None) -> Built:
     if len(actions) > MAX_ACTIONS:
         return Built(text, [f'too many actions ({len(actions)}); at most {MAX_ACTIONS} are allowed'], [])
-    editor = Editor(text, inventory, libs, project, sheets, existing_files)
+    editor = Editor(text, inventory, libs, project, sheets, existing_files, parts)
     errors, lines = [], []
     for index, action in enumerate(actions, start=1):
         try:
@@ -1253,7 +1390,7 @@ def build_edits(actions: list[Action], text: str, inventory: dict, libs: Librari
             errors.append(f'action {index} ({action.kind}): {error}')
     root = editor.states['/']
     files, created = editor.results()
-    return Built(root.text.replace('\n', root.newline), errors, lines, files, created)
+    return Built(root.text.replace('\n', root.newline), errors, lines, files, created, editor.imports)
 
 
 def describe_components(text: str) -> list[dict]:
@@ -1458,19 +1595,53 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def library_problems(files: dict[str, str | bytes], imports: list[dict], before: dict, after: dict, libs: Libraries,
+                     cli: str) -> list[str]:
+    """What a written footprint or symbol must satisfy: KiCad loads it and the part's pins all have a pad."""
+    problems = []
+    for file, content in files.items():
+        if file.startswith(f'{FOOTPRINT_FOLDER}/') and file.endswith('.kicad_mod') and isinstance(content, str):
+            reason = footprint_loads(cli, content, Path(file).stem)
+            if reason:
+                problems.append(f'{file}: {reason}')
+        elif file == SYMBOL_FILE and isinstance(content, str):
+            for item in imports:
+                if item['kind'] == 'symbol':
+                    name = item['lib_id'].split(':', 1)[1]
+                    reason = symbol_loads(cli, content, name)
+                    if reason:
+                        problems.append(f'{SYMBOL_FILE}: {name}: {reason}')
+    pins = {item['reference']: item['pins'] for file, text in files.items()
+            if file.endswith('.kicad_sch') and isinstance(text, str) for item in describe_components(text)}
+    old = {item['reference']: item['footprint'] for item in before['components']}
+    for item in after['components']:
+        reference, footprint = item['reference'], item['footprint']
+        if not footprint or footprint == old.get(reference) or reference not in pins:
+            continue
+        try:
+            text = footprint_file(footprint, libs.footprints, libs.project).read_text(encoding='utf-8', errors='replace')
+        except (LibraryError, OSError):
+            continue
+        pads = set(re.findall(r'\(pad "([^"]*)"', text))
+        missing = [pin for pin in pins[reference] if pin not in pads]
+        if pads and missing:
+            problems.append(f'{reference}: pin(s) {", ".join(missing[:6])} of its symbol have no pad in {footprint}')
+    return problems
+
+
 def execute(schematic: Path, actions: list[Action], cli: str, *, make_backup: bool,
-            rollback_on_erc_worse: bool) -> dict:
-    libs = libraries(cli)
+            rollback_on_erc_worse: bool, parts: PartStore | None = None) -> dict:
+    folder = schematic.parent
+    libs = replace(libraries(cli), project=folder)
     before = read_schematic(schematic, cli)
     report_before = check_document(schematic, cli, 'erc')['report']
     sheets = load_hierarchy(schematic)
     original = schematic.read_bytes()
-    folder = schematic.parent
     built = build_edits(actions, original.decode('utf-8'), before, libs, schematic.stem, sheets,
-                        {path.name for path in folder.glob('*.kicad_sch')})
+                        {path.name for path in folder.glob('*.kicad_sch')}, parts)
     if built.errors:
         return {'applied': False, 'rolled_back': False, 'errors': built.errors}
-    files = {file: text.encode('utf-8') for file, text in built.files.items()}
+    files = {file: data if isinstance(data, bytes) else data.encode('utf-8') for file, data in built.files.items()}
     previous = {file: (folder / file).read_bytes() if (folder / file).is_file() else None for file in files}
     stamp = f'{datetime.now():%Y%m%d%H%M%S}'
     backups: dict[str, Path] = {}
@@ -1484,17 +1655,26 @@ def execute(schematic: Path, actions: list[Action], cli: str, *, make_backup: bo
         for file, data in previous.items():
             if data is None:
                 (folder / file).unlink(missing_ok=True)
+                if (folder / file).parent != folder:
+                    try:
+                        (folder / file).parent.rmdir()
+                    except OSError:
+                        pass
             else:
                 replace_atomically(folder / file, data)
         for backup in backups.values():
             backup.unlink(missing_ok=True)
 
-    for file, data in files.items():
-        replace_atomically(folder / file, data)
     try:
+        for file, data in files.items():
+            (folder / file).parent.mkdir(parents=True, exist_ok=True)
+            replace_atomically(folder / file, data)
         after = read_schematic(schematic, cli)
         report_after = check_document(schematic, cli, 'erc')['report']
-        problems = verify(before, after, actions, '\n'.join(built.files.values()), report_after)
+        sheet_text = '\n'.join(text for file, text in built.files.items()
+                               if file.endswith('.kicad_sch') and isinstance(text, str))
+        problems = verify(before, after, actions, sheet_text, report_after)
+        problems += library_problems(built.files, built.imports, before, after, libs, cli)
         if rollback_on_erc_worse and sum(erc_summary(report_after).values()) > sum(erc_summary(report_before).values()):
             problems.append('ERC reports more violations than before')
         if problems:
@@ -1513,7 +1693,7 @@ def execute(schematic: Path, actions: list[Action], cli: str, *, make_backup: bo
                    'backup': str(backups[file]) if file in backups else None,
                    'before_sha256': sha256_hex(previous[file]) if previous[file] is not None else None,
                    'after_sha256': sha256_hex(data)} for file, data in files.items()],
-        'changes': built.lines,
+        'changes': built.lines, 'imports': built.imports,
         'erc_before': erc_summary(report_before), 'erc_after': erc_summary(report_after),
         'new_violations': [violation_keys(report_after)[key] for key in sorted(new)],
     }
