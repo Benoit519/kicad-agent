@@ -169,3 +169,9 @@ input[type="file"] { width: 100%; margin-top: 4px; }
 .photo-thumb { display: block; max-width: 100%; max-height: 260px; border: 1px solid var(--border); border-radius: 6px; margin: 8px 0; background: #fff; }
 .photo-box button { margin-top: 8px; }
 .actions { margin-top: 12px; }
+.preview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.preview-figure { margin: 0; }
+.preview.light { background: #fff; }
+.preview { display: block; width: 100%; max-height: 420px; object-fit: contain; background: #0b1220; border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
+.preview-figure figcaption { font-size: 13px; text-align: center; margin-top: 4px; }
+

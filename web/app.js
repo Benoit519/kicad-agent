@@ -27,6 +27,16 @@ const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const PHOTO_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 const PHOTO_ANALYZE_TEXT = 'Analyse de la photo';
 const PHOTO_REPRODUCE_TEXT = 'Reproduction du circuit de la photo dans ce schéma';
+const PCB_SYNC_REQUEST = 'Update the PCB from the schematic.';
+
+function requestTitle(request) {
+  if (request === PCB_SYNC_REQUEST) return 'Mise à jour du PCB depuis le schéma';
+  return request || 'Corrections ERC automatiques';
+}
+
+function isPcb(path) {
+  return String(path).trim().toLowerCase().endsWith('.kicad_pcb');
+}
 
 const state = { selected: null, rendered: '', busy: false, photo: null };
 
@@ -113,7 +123,7 @@ function renderList(runs) {
   }
   for (const run of runs) {
     const button = el('button', { className: 'run-item', attrs: { type: 'button', 'data-id': run.run_id } },
-      el('span', { text: `${run.image_id ? '[photo] ' : ''}${run.request ? run.request.slice(0, 80) : 'Corrections ERC automatiques'}`, className: 'title' }),
+      el('span', { text: `${run.image_id ? '[photo] ' : ''}${requestTitle(run.request).slice(0, 80)}`, className: 'title' }),
       el('span', { text: `${baseName(run.schematic)} · ${formatTime(run.created_at)}`, className: 'meta' }),
       badge(STATUS_LABELS[run.status] || run.status, run.status));
     if (run.run_id === state.selected) button.setAttribute('aria-current', 'true');
@@ -122,11 +132,11 @@ function renderList(runs) {
   }
 }
 
-function ercTable(before, after) {
+function ercTable(before, after, label = 'Violation ERC') {
   const types = [...new Set([...Object.keys(before || {}), ...Object.keys(after || {})])].sort();
   if (!types.length) return el('p', { text: 'Aucune violation avant ni après.', className: 'hint' });
   const table = el('table', {},
-    el('thead', {}, el('tr', {}, el('th', { text: 'Violation ERC' }),
+    el('thead', {}, el('tr', {}, el('th', { text: label }),
       el('th', { text: 'Avant', className: 'num' }), el('th', { text: 'Après', className: 'num' }))));
   const body = el('tbody');
   for (const type of types) {
@@ -143,6 +153,31 @@ function changeList(changes) {
   const list = el('ol', { className: 'changes' });
   for (const change of changes || []) list.append(el('li', { text: change }));
   return list;
+}
+
+const PREVIEW_NAME = /^[0-9a-f]{16}-(before|after)-[1-4]\.svg$/;
+
+function previewFigure(name, caption, light) {
+  if (!name || !PREVIEW_NAME.test(name)) return el('figure', { className: 'preview-figure' },
+    el('p', { text: 'Nouvelle page', className: 'hint' }), el('figcaption', { text: caption }));
+  const url = `/previews/${encodeURIComponent(name)}`;
+  const image = el('img', { className: light ? 'preview light' : 'preview', attrs: { src: url, alt: caption } });
+  // KiCad draws an empty board as an SVG without size.
+  image.addEventListener('load', () => { if (!image.naturalWidth) image.replaceWith(el('p', { text: 'Vide', className: 'hint' })); });
+  const link = el('a', { attrs: { href: url, target: '_blank', rel: 'noopener', title: 'Ouvrir en grand' } }, image);
+  return el('figure', { className: 'preview-figure' }, link, el('figcaption', { text: caption }));
+}
+
+function previewBlock(preview, title, light = false) {
+  const pages = preview && Array.isArray(preview.pages) ? preview.pages : [];
+  if (!pages.length) return null;
+  const block = el('div', {}, el('h3', { text: title }));
+  for (const page of pages) {
+    if (pages.length > 1 || page.file) block.append(el('p', { text: String(page.file || ''), className: 'hint' }));
+    block.append(el('div', { className: 'preview-grid' }, previewFigure(page.before, 'Avant', light),
+      previewFigure(page.after, 'Après (simulé)', light)));
+  }
+  return block;
 }
 
 function analysisBlock(analysis) {
@@ -218,7 +253,16 @@ function renderReview(view, body) {
   body.append(el('p', { text: review.summary || '', className: 'summary' }));
 
   body.append(el('h3', { text: 'Modifications prévues' }), changeList(review.changes));
-  body.append(el('h3', { text: 'Contrôle ERC (simulé sur une copie)' }), ercTable(review.erc_before, review.erc_after));
+  if (review.domain === 'pcb') {
+    body.append(el('h3', { text: 'Contrôle DRC (simulé sur une copie)' }),
+      ercTable(review.drc_before, review.drc_after, 'Contrôle DRC'));
+    const preview = previewBlock(review.preview, 'Aperçu de la carte (cuivre et sérigraphie)');
+    if (preview) body.append(preview);
+  } else {
+    body.append(el('h3', { text: 'Contrôle ERC (simulé sur une copie)' }), ercTable(review.erc_before, review.erc_after));
+    const preview = previewBlock(review.preview, 'Aperçu du schéma (pages modifiées)', true);
+    if (preview) body.append(preview);
+  }
 
   const fresh = review.new_violations || [];
   if (fresh.length) {
@@ -270,6 +314,7 @@ function renderOutcome(view, body) {
   if (outcome.status === 'image_analyzed' && view.image_id) renderReproduce(view, body);
   if (outcome.changes) body.append(el('h3', { text: outcome.status === 'undone' ? 'Retour en arrière' : 'Modifications appliquées' }), changeList(outcome.changes));
   if (outcome.erc_after) body.append(el('h3', { text: 'Contrôle ERC' }), ercTable(outcome.erc_before, outcome.erc_after));
+  if (outcome.drc_after) body.append(el('h3', { text: 'Contrôle DRC' }), ercTable(outcome.drc_before, outcome.drc_after, 'Contrôle DRC'));
   if (outcome.backup) {
     const label = outcome.status === 'undone' ? 'Copie du fichier avant l\u2019annulation : ' : 'Sauvegarde de l\u2019original : ';
     body.append(el('p', { className: 'hint' }, document.createTextNode(label), el('code', { text: outcome.backup })));
@@ -333,7 +378,7 @@ function renderDetail(view) {
 
   const body = $('detail-body');
   body.replaceChildren();
-  body.append(el('h3', { text: view.request || 'Corrections ERC automatiques', className: 'detail-title' }),
+  body.append(el('h3', { text: requestTitle(view.request), className: 'detail-title' }),
     el('p', { text: view.schematic, className: 'path' }),
     badge(STATUS_LABELS[view.status] || view.status, view.status));
   if (view.image_id) body.append(photoThumb(view.image_id));
@@ -393,7 +438,7 @@ async function submitRun(imageOnly) {
       request: $('request').value.trim(),
       analyze: $('analyze').checked,
     };
-    if (state.photo) {
+    if (state.photo && !isPcb(schematic)) {
       payload.image_id = state.photo.id;
       payload.image_only = imageOnly;
       payload.reread = $('reread').checked;
@@ -466,6 +511,20 @@ try {
 showPhoto();
 
 $('schematic').value = sessionStorage.getItem(SCHEMATIC_KEY) || '';
+
+function showTools() {
+  const pcb = isPcb($('schematic').value);
+  $('schematic-tools').hidden = pcb;
+  if (pcb) {
+    $('analyze').checked = false;
+    $('analyze-photo').hidden = true;
+  } else {
+    showPhoto();
+  }
+}
+
+$('schematic').addEventListener('input', showTools);
+showTools();
 
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);

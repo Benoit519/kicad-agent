@@ -3,6 +3,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
@@ -19,6 +20,9 @@ import kicad_agent
 from image_store import EXTENSIONS, MAX_IMAGE_BYTES, ImageError, ImageStore, sniff
 from kicad_planner import describe_action
 from kicad_workflow import build_graph
+from pcb_actions import PcbAction
+from pcb_planner import SYNC_REQUEST, describe_pcb_action
+from pcb_workflow import build_pcb_graph
 from schematic_actions import Action
 from schematic_revert import undo_problems, undo_target
 
@@ -26,6 +30,8 @@ LIST_LIMIT = 50
 HISTORY_LIMIT = 20
 LOOPBACK_HOSTS = ['127.0.0.1', 'localhost']
 PHOTO_REQUEST = 'Reproduce in this schematic the circuit read from the photo.'
+PREVIEW_NAME = re.compile(r'[0-9a-f]{16}-(?:before|after)-[1-4]\.svg')
+DOCUMENT_SUFFIXES = ('.kicad_sch', '.kicad_pcb')
 WEB_DIR = Path(__file__).with_name('web')
 PAGES = {
     '/': ('index.html', 'text/html; charset=utf-8'),
@@ -80,7 +86,10 @@ class RunService:
         self.roots = [root.resolve(strict=True) for root in roots]
         self.checkpoints = sqlite3.connect(database, check_same_thread=False, timeout=30)
         self.checkpoints.execute('PRAGMA journal_mode=WAL')
-        self.graph = build_graph(SqliteSaver(self.checkpoints))
+        saver = SqliteSaver(self.checkpoints)
+        self.previews = database.with_name(database.name + '-previews')
+        self.graph = build_graph(saver, self.previews)
+        self.pcb_graph = build_pcb_graph(saver, self.previews)
         self.runs = sqlite3.connect(database, check_same_thread=False, timeout=30)
         self.runs.execute('CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, '
                           'schematic TEXT NOT NULL, request TEXT NOT NULL, error TEXT)')
@@ -104,12 +113,15 @@ class RunService:
         try:
             path = Path(value).resolve(strict=True)
         except (OSError, ValueError):
-            raise RunError(400, 'The schematic file does not exist')
-        if not path.is_file() or path.suffix.lower() != '.kicad_sch':
-            raise RunError(400, 'Expected a .kicad_sch file')
+            raise RunError(400, 'The file does not exist')
+        if not path.is_file() or path.suffix.lower() not in DOCUMENT_SUFFIXES:
+            raise RunError(400, 'Expected a .kicad_sch or .kicad_pcb file')
         if not any(path.is_relative_to(root) for root in self.roots):
-            raise RunError(403, 'The schematic is outside the folders this server may edit')
+            raise RunError(403, 'The file is outside the folders this server may edit')
         return path
+
+    def graph_for(self, document: str):
+        return self.pcb_graph if document.lower().endswith('.kicad_pcb') else self.graph
 
     def _config(self, run_id: str) -> dict:
         return {'configurable': {'thread_id': run_id}}
@@ -132,7 +144,7 @@ class RunService:
 
     def _invoke(self, run_id: str, payload) -> None:
         try:
-            self.graph.invoke(payload, self._config(run_id))
+            self.graph_for(self._row(run_id)[0]).invoke(payload, self._config(run_id))
             self._cache_reading(run_id)
             self._remember(run_id)
         except Exception as error:
@@ -143,9 +155,11 @@ class RunService:
 
     def _cache_reading(self, run_id: str) -> None:
         """A photo is read once: asking to analyze, then to reproduce it, reuses the same reading."""
-        values = self.graph.get_state(self._config(run_id)).values
         image_id = self._row(run_id)[4]
-        if image_id and values and values.get('reading'):
+        if not image_id:
+            return
+        values = self.graph.get_state(self._config(run_id)).values
+        if values and values.get('reading'):
             with self.lock:
                 self.runs.execute('INSERT OR REPLACE INTO image_readings (image_id, reading) VALUES (?, ?)',
                                   (image_id, json.dumps(values['reading'])))
@@ -165,15 +179,17 @@ class RunService:
 
     def _remember(self, run_id: str) -> None:
         """Keep a compact record of a finished exchange; it feeds the model's memory and the undo checks."""
-        snapshot = self.graph.get_state(self._config(run_id))
+        snapshot = self.graph_for(self._row(run_id)[0]).get_state(self._config(run_id))
         values = snapshot.values
         if not values or snapshot.next or 'outcome' not in values:
             return
         outcome = values['outcome']
+        describe = ((lambda action: describe_pcb_action(PcbAction(**action))) if 'board' in values
+                    else (lambda action: describe_action(Action(**action))))
         exchange = {
             'request': values.get('request', ''), 'summary': values.get('summary', ''),
             'outcome_status': outcome['status'],
-            'commands': [describe_action(Action(**action)) for action in values.get('actions', [])],
+            'commands': [describe(action) for action in values.get('actions', [])],
             'changes': outcome.get('changes') or [], 'question': outcome.get('question', ''),
             'reason': outcome.get('reason') or outcome.get('error') or '', 'backup': outcome.get('backup'),
             'before_sha256': outcome.get('before_sha256'), 'after_sha256': outcome.get('after_sha256'),
@@ -208,6 +224,9 @@ class RunService:
         if body.undo_run_id and not any(item['run_id'] == body.undo_run_id for item in history):
             raise RunError(404, 'That modification is not in the history of this schematic')
         image_path = ''
+        is_pcb = schematic.suffix.lower() == '.kicad_pcb'
+        if is_pcb and (body.image_id or body.image_only or body.analyze):
+            raise RunError(400, 'Photos and Copilot analysis are only available for schematics')
         if body.image_id:
             found = self.images.find(body.image_id)
             if found is None:
@@ -220,12 +239,18 @@ class RunService:
         request = body.request.strip()
         if body.image_id and not body.image_only and not request:
             request = PHOTO_REQUEST
+        if is_pcb and not request and not body.undo_run_id:
+            request = SYNC_REQUEST
         run_id = uuid4().hex
         self._record(run_id, schematic=str(schematic), request=request, image_id=body.image_id)
-        initial = {'schematic': str(schematic), 'cli': self.cli, 'socket': None, 'analyze': body.analyze,
-                   'question': kicad_agent.DEFAULT_QUESTION, 'model': self.model, 'request': request,
-                   'history': history, 'undo_run_id': body.undo_run_id,
-                   'image_path': image_path, 'image_only': body.image_only}
+        if is_pcb:
+            initial = {'board': str(schematic), 'cli': self.cli, 'socket': None, 'model': self.model,
+                       'request': request, 'history': history, 'undo_run_id': body.undo_run_id}
+        else:
+            initial = {'schematic': str(schematic), 'cli': self.cli, 'socket': None, 'analyze': body.analyze,
+                       'question': kicad_agent.DEFAULT_QUESTION, 'model': self.model, 'request': request,
+                       'history': history, 'undo_run_id': body.undo_run_id,
+                       'image_path': image_path, 'image_only': body.image_only}
         if image_path and not body.reread:
             initial['reading'] = self.cached_reading(body.image_id)
         with self.lock:
@@ -251,7 +276,7 @@ class RunService:
             return {**view, 'status': 'running'}
         if error:
             return {**view, 'status': 'failed', 'error': error}
-        snapshot = self.graph.get_state(self._config(run_id))
+        snapshot = self.graph_for(schematic).get_state(self._config(run_id))
         for task in snapshot.tasks:
             for interrupt in task.interrupts:
                 return {**view, 'status': 'awaiting_validation', 'review': interrupt.value}
@@ -355,6 +380,12 @@ def create_app(service: RunService, allowed_hosts: list[str] | None = None) -> F
         if path is None:
             raise HTTPException(404, 'Unknown image')
         return FileResponse(path, media_type=sniff(path.read_bytes()))
+
+    @app.get('/previews/{name}')
+    def get_preview(name: str) -> FileResponse:
+        if not PREVIEW_NAME.fullmatch(name) or not (service.previews / name).is_file():
+            raise HTTPException(404, 'Unknown preview')
+        return FileResponse(service.previews / name, media_type='image/svg+xml')
 
     return app
 

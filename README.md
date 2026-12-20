@@ -78,12 +78,13 @@ A local FastAPI service (`--port 8765`, `--db kicad-agent.sqlite`) runs the same
 | `GET /runs` | The 50 most recent runs |
 | `POST /images` (raw PNG, JPEG or WebP bytes, `Content-Type: image/...`) | Store a photo (201, returns `image_id`, its SHA-256); the type is checked from the bytes, at most 5 MB |
 | `GET /images/{image_id}` | The stored photo (only a 64-character hash is accepted) |
+| `GET /previews/{name}` | A before or after SVG of a proposal (only generated names `<16 hex>-before-N.svg` or `-after-N.svg`, N from 1 to 4) |
 
 Nothing is written before a decision with `approved: true`. `accept_editor_risk` must be `true` unless KiCad IPC confirms no editor has the project open, because saving from an open editor would overwrite the edit. The database holds the schematic text and proposals of each run, never the Copilot token.
 
 ### Web interface
 
-Open `http://127.0.0.1:8765/` while the server runs. The page (French, no framework, no external requests) lets you send a request, follow the list of runs, and review a proposal: planned changes, ERC before and after, new violations, editor status and the optional Copilot analysis. **Appliquer au fichier** stays disabled while KiCad may have the project open until you tick the risk box, and **Refuser** writes nothing. Everything shown, including model output and schematic text, is inserted with `textContent`, and a strict Content-Security-Policy (no inline script or style, no eval, no framing) is sent on every response; tests fail if the page or script gains inline code, `innerHTML` or external URLs. The files are in `web/`.
+Open `http://127.0.0.1:8765/` while the server runs. The page (French, no framework, no external requests) lets you send a request, follow the list of runs, and review a proposal: planned changes, ERC before and after, new violations, editor status and the optional Copilot analysis. A before/after preview of every sheet or board the proposal changes is drawn by `kicad-cli` (`sch export svg`, `pcb export svg`) from the simulated copy, cropped to what is drawn, and opens full size when clicked (at most four pages, 8 MB each; the export date inside the SVG is ignored when deciding which pages changed). **Appliquer au fichier** stays disabled while KiCad may have the project open until you tick the risk box, and **Refuser** writes nothing. Everything shown, including model output and schematic text, is inserted with `textContent`, and a strict Content-Security-Policy (no inline script or style, no eval, no framing) is sent on every response; tests fail if the page or script gains inline code, `innerHTML` or external URLs. The files are in `web/`.
 
 ### Memory and undo
 
@@ -106,6 +107,28 @@ In the web page, pick a PNG, JPEG or WebP photo or screenshot of a circuit (5 MB
 3. **Memory.** A photo is read once; asking to analyze it and then to reproduce it reuses the stored reading (tick **Relire la photo** to read it again). Corrections typed in the request win over the reading.
 
 Photos are kept under their SHA-256 in `<database>-images/` next to the database (never named by the client) and are sent to Copilot only when a run uses them. The reading can be wrong: read the table and the doubts before validating. Limits: parts with several units (most op-amps, logic gates), derived symbols, sub-sheets and wire drawing are not supported, so such parts end with a question; reproduced circuits are laid out in columns joined by net labels, not drawn like the photo; rails such as GND and +5V become net labels unless the schematic already has the matching power symbol.
+
+## Editing the PCB
+
+Give the server or the web page a `.kicad_pcb` file instead of a schematic and the same pipeline edits the board: Copilot chooses commands from a closed catalog, code checks them, KiCad checks the result on a copy, you validate, and only then the file is written (backup first, atomic replace, undo). KiCad 11 has no Python board API, so the board text is edited directly and `kicad-cli` is the judge: `pcb drc` (with `--schematic-parity` when `<name>.kicad_sch` sits next to the board, and zones refilled in memory), `pcb export pos` to read back where KiCad puts each footprint, and `sch export netlist` for parts and nets. An empty request runs `sync`.
+
+| Command | Effect |
+| --- | --- |
+| `sync` | Add the footprints the saved schematic assigns and the board lacks (in a grid beside the board) and set the net, pin function and link of every pad, exactly as KiCad names them (`/SIG`, `/sheet/NET`, `{slash}`); nothing is moved or deleted, parts without a footprint are reported |
+| `add_footprint REF LIB:FP X Y [ROT] [front\|back] [VALUE]` | Add a footprint from the KiCad libraries (or the project `fp-lib-table`); linked to the schematic symbol of the same reference when there is one, otherwise a free part (mounting hole, test point) |
+| `place REF X Y [ROT] [front\|back]`, `shift REF DX DY`, `rotate REF ANGLE`, `flip REF` | Move, turn and flip to the other side (mirrored top to bottom, KiCad's default); pads and texts keep their absolute angle in step |
+| `lock REF`, `unlock REF`, `delete_footprint REF`, `change_footprint REF LIB:FP` | Locked parts are never moved; a swap keeps place, side and the nets of pads with the same number |
+| `outline X Y W H [RADIUS]` | Board outline on `Edge.Cuts`, optionally with rounded corners; replaces the previous one |
+| `route A B [LAYER] [WIDTH]` | Track between two points (`REF.PAD` or `X,Y`) on one layer; tries a straight line, then 45 degree corners, and refuses when every path would come closer than the clearance to another net |
+| `track NET LAYER WIDTH P1 P2 ...` | Track along your own points; every segment must be horizontal, vertical or at 45 degrees and keep the clearance |
+| `via NET X Y [DIAMETER DRILL]`, `ripup NET [LAYER]`, `track_width NET WIDTH` | Vias, tear up a net's copper, change track widths |
+| `zone NET LAYER [X Y W H]`, `fill_zones` | Copper zone (the outline by default) filled by KiCad itself with `--refill-zones --save-board` |
+| `text "TEXT" X Y [LAYER] [SIZE]` | Silkscreen text |
+| `undo` | Restore the board as it was before the last applied modification (same safeguards as for schematics) |
+
+What KiCad proves before you see the proposal: every footprint is where it was asked to be (position, orientation and side read back with `pcb export pos`), a track that should join two pads leaves them connected, no short circuit or track crossing appears that was not there before, and the DRC counts before and after are shown with every new finding (unrouted connections are shown in the table but not as warnings). A plan that fails any of these is rolled back or sent back to the model with the reason, up to three attempts. The review page shows the board before and after as SVG previews (copper and silkscreen). Footprints that move leave their tracks behind (the DRC then reports the dangling ends); rip up and route the net again.
+
+Limits: no autorouter, no differential pairs or net classes, no inner-layer or blind via logic (a via joins the outer layers), no editing of the schematic from here (a footprint assigned only in the board is flagged by the parity check), 3D model offsets are not adjusted when a footprint is flipped, and `sync` does not delete footprints that left the schematic. KiCad descriptions in the DRC table follow your KiCad language.
 
 ## Fixing the schematic without the workflow
 

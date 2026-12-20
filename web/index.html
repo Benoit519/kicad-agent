@@ -18,13 +18,14 @@
     <section id="new-run" aria-labelledby="new-run-title">
       <h2 id="new-run-title">Nouvelle demande</h2>
       <form id="run-form">
-        <label for="schematic">Schéma racine (.kicad_sch)</label>
-        <input id="schematic" type="text" spellcheck="false" placeholder="C:\Users\vous\Documents\projet\projet.kicad_sch" required>
+        <label for="schematic">Fichier racine (.kicad_sch ou .kicad_pcb)</label>
+        <input id="schematic" type="text" spellcheck="false" placeholder="C:\Users\vous\Documents\projet\projet.kicad_sch ou projet.kicad_pcb" required>
 
         <label for="request">Modification souhaitée</label>
         <textarea id="request" rows="5" maxlength="2000"
-                  placeholder="Ex. : ajoute une résistance R2 de 10k, connecte sa broche 1 à la broche 1 de C1 et sa broche 2 au réseau +3.3V. Laissez vide pour proposer les corrections ERC."></textarea>
+                  placeholder="Schéma, ex. : ajoute une résistance R2 de 10k, connecte sa broche 1 à la broche 1 de C1 et sa broche 2 au réseau +3.3V. Laissez vide pour proposer les corrections ERC. PCB, ex. : dessine un contour de 60 x 40 mm, place R1 et C1 côte à côte et relie leurs broches 1. Laissez vide pour mettre le PCB à jour depuis le schéma."></textarea>
 
+        <div id="schematic-tools">
         <label class="inline"><input id="analyze" type="checkbox"> Demander aussi une analyse du schéma à Copilot</label>
 
         <label for="photo">Photo d'un schéma (facultatif : PNG, JPEG ou WebP, 5 Mo maximum)</label>
@@ -35,6 +36,7 @@
           <label class="inline"><input id="reread" type="checkbox"> Relire la photo (ignorer la lecture mémorisée)</label>
           <button type="button" id="photo-remove">Retirer la photo</button>
         </div>
+        </div>
 
         <div class="actions">
           <button type="submit" class="primary">Préparer la proposition</button>
@@ -42,7 +44,7 @@
         </div>
       </form>
       <p id="form-message" class="notice" role="alert"></p>
-      <p class="hint">Rien n'est écrit dans le fichier avant que vous validiez la proposition. Les derniers échanges sur ce schéma sont transmis à Copilot pour qu'il comprenne le contexte (« la résistance que tu viens d'ajouter »). Pour revenir en arrière, utilisez le bouton « Annuler cette modification » d'une demande appliquée, ou écrivez « annule ta dernière modification ». Avec une photo, « Analyser la photo seulement » la décrit sans rien modifier ; « Préparer la proposition » (demande vide ou précisée) prépare sa reproduction dans le schéma. La photo est envoyée à Copilot et la lecture peut contenir des erreurs : vérifiez-la avant de valider.</p>
+      <p class="hint">Rien n'est écrit dans le fichier avant que vous validiez la proposition. Les derniers échanges sur ce schéma sont transmis à Copilot pour qu'il comprenne le contexte (« la résistance que tu viens d'ajouter »). Pour revenir en arrière, utilisez le bouton « Annuler cette modification » d'une demande appliquée, ou écrivez « annule ta dernière modification ». Avec une photo, « Analyser la photo seulement » la décrit sans rien modifier ; « Préparer la proposition » (demande vide ou précisée) prépare sa reproduction dans le schéma. La photo est envoyée à Copilot et la lecture peut contenir des erreurs : vérifiez-la avant de valider. Pour un PCB (.kicad_pcb), l'agent propose des modifications de placement, de contour, de pistes, de vias et de zones que KiCad contrôle (DRC) sur une copie avant votre validation ; l'aperçu avant/après est affiché. Ouvrez le PCB dans KiCad 11 après l'application, et fermez-le avant de valider.</p>
     </section>
 
     <section id="runs" aria-labelledby="runs-title">

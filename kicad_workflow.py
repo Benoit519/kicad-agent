@@ -18,6 +18,7 @@ from circuit_reader import read_circuit
 from copilot_probe import load_token
 from image_store import ImageError, sniff
 from kicad_planner import Plan, build_plan_prompt, erc_fix_actions, parse_plan, symbol_help
+from previews import schematic_preview
 from schematic_actions import Action, describe_components, execute, libraries, paper_dimensions
 from schematic_fix import approval_token, copy_project, erc_summary, read_text
 from schematic_hierarchy import hierarchy_digest, load_hierarchy
@@ -212,7 +213,7 @@ def folder_size(folder: Path) -> int:
     return sum(path.stat().st_size for path in folder.rglob('*') if path.is_file())
 
 
-def simulate_undo(state: State, schematic: Path, actions: list[Action]) -> dict:
+def simulate_undo(state: State, schematic: Path, actions: list[Action], previews: Path | None = None) -> dict:
     if len(actions) != 1:
         return {'simulation': None, 'plan_errors': ['undo must be the only command of a plan']}
     target, reason = find_undo_target(state.get('history') or [], actions[0].value)
@@ -225,29 +226,37 @@ def simulate_undo(state: State, schematic: Path, actions: list[Action]) -> dict:
         copy = Path(temp) / 'project'
         copy_project(schematic.parent, copy)
         result = restore_backup(copy / schematic.name, target, state['cli'], make_backup=False)
-    if not result['applied']:
-        return {'simulation': None, 'plan_errors': result.get('errors') or [result['error']]}
+        if not result['applied']:
+            return {'simulation': None, 'plan_errors': result.get('errors') or [result['error']]}
+        preview = schematic_preview(state['cli'], schematic, copy / schematic.name, previews,
+                                    approval_token(state['file_digest'], state['actions']))
     return {'undo_target': target, 'plan_errors': [],
-            'simulation': {key: result[key] for key in ('changes', 'erc_before', 'erc_after', 'new_violations')}}
+            'simulation': {key: result[key] for key in ('changes', 'erc_before', 'erc_after', 'new_violations')}
+                          | {'preview': preview}}
 
 
-def simulate(state: State) -> dict:
-    """Run the plan on a throwaway copy of the project so the user reviews proven results."""
-    schematic = Path(state['schematic'])
-    if folder_size(schematic.parent) > MAX_SIMULATION_BYTES:
-        return {'simulation': None, 'plan_error': 'The project folder is too large to simulate on a copy.'}
-    actions = [Action(**action) for action in state['actions']]
-    if any(action.kind == 'undo_last' for action in actions):
-        return simulate_undo(state, schematic, actions)
-    with TemporaryDirectory(prefix='kicad-simulation-') as temp:
-        copy = Path(temp) / 'project'
-        copy_project(schematic.parent, copy)
-        result = execute(copy / schematic.name, actions, state['cli'], make_backup=False,
-                         rollback_on_erc_worse=not state.get('request'))
-    if result['applied']:
-        return {'simulation': {key: result[key] for key in ('changes', 'erc_before', 'erc_after', 'new_violations')},
+def make_simulate(previews: Path | None):
+    def simulate(state: State) -> dict:
+        """Run the plan on a throwaway copy of the project so the user reviews proven results."""
+        schematic = Path(state['schematic'])
+        if folder_size(schematic.parent) > MAX_SIMULATION_BYTES:
+            return {'simulation': None, 'plan_error': 'The project folder is too large to simulate on a copy.'}
+        actions = [Action(**action) for action in state['actions']]
+        if any(action.kind == 'undo_last' for action in actions):
+            return simulate_undo(state, schematic, actions, previews)
+        with TemporaryDirectory(prefix='kicad-simulation-') as temp:
+            copy = Path(temp) / 'project'
+            copy_project(schematic.parent, copy)
+            result = execute(copy / schematic.name, actions, state['cli'], make_backup=False,
+                             rollback_on_erc_worse=not state.get('request'))
+            if not result['applied']:
+                return {'simulation': None, 'plan_errors': result.get('errors') or [result['error']]}
+            preview = schematic_preview(state['cli'], schematic, copy / schematic.name, previews,
+                                        approval_token(state['file_digest'], state['actions']))
+        return {'simulation': {key: result[key] for key in ('changes', 'erc_before', 'erc_after', 'new_violations')}
+                              | {'preview': preview},
                 'plan_errors': []}
-    return {'simulation': None, 'plan_errors': result.get('errors') or [result['error']]}
+    return simulate
 
 
 def after_simulate(state: State) -> str:
@@ -272,6 +281,7 @@ def review(state: State) -> dict:
         'erc_before': simulation['erc_before'],
         'erc_after': simulation['erc_after'],
         'new_violations': simulation['new_violations'],
+        'preview': simulation.get('preview'),
         'analysis': state.get('analysis'),
         'reading': state.get('reading'),
         'editor': state['editor'],
@@ -334,10 +344,11 @@ TERMINAL_NODES = (apply, declined, nothing_to_fix, needs_clarification, plan_fai
                   not_a_circuit)
 
 
-def build_graph(checkpointer=None):
+def build_graph(checkpointer=None, previews: Path | None = None):
     graph = StateGraph(State)
-    for node in (read, analyze, read_image, plan, simulate, review, *TERMINAL_NODES):
+    for node in (read, analyze, read_image, plan, review, *TERMINAL_NODES):
         graph.add_node(node.__name__, node)
+    graph.add_node('simulate', make_simulate(previews))
     graph.add_edge(START, 'read')
     graph.add_edge('read', 'analyze')
     graph.add_edge('analyze', 'read_image')
